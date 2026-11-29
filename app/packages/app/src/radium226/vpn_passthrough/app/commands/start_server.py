@@ -1,7 +1,9 @@
 import asyncio
+import signal
 from pathlib import Path
 
 import click
+from loguru import logger
 
 from radium226.vpn_passthrough.server import Server, ServerConfig
 from radium226.vpn_passthrough.messages import TunnelInfo
@@ -32,6 +34,19 @@ def start_server(config_folder_path: Path | None) -> None:
         ) as server:
             sd_notify("READY=1")
             _on_tunnels_changed([])
-            await server.wait_forever()
+            # Stop on SIGTERM (systemd) or SIGINT by leaving the server's context, which tears the tunnels down,
+            # rather than dying with them still set up
+            loop = asyncio.get_running_loop()
+            serving = asyncio.create_task(server.wait_forever())
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, serving.cancel)
+            try:
+                await serving
+            except asyncio.CancelledError:
+                logger.info("Stopping: tearing down the tunnels")
+                sd_notify("STOPPING=1")
+            finally:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    loop.remove_signal_handler(sig)
 
     asyncio.run(_run())

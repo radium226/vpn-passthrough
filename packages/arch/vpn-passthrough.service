@@ -6,6 +6,9 @@ After=network.target
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/bin/vpn-passthrough start-server
+# Only the daemon gets SIGTERM, so that it tears its tunnels down itself, stopping their OpenVPN, dnsmasq and namespace
+# in order: what is left once it exits gets SIGKILL
+KillMode=mixed
 Restart=on-failure
 RestartSec=5
 Group=vpn-passthrough

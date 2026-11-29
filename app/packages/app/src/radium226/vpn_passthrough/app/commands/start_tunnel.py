@@ -45,7 +45,7 @@ def start_tunnel(config_folder_path: Path | None, region_id: str | None, backend
     async def _run() -> None:
         async with Client.connect(client_config) as client:
             loop = asyncio.get_running_loop()
-            stopping = False
+            destroying: asyncio.Task[None] | None = None
 
             def on_ready() -> None:
                 sd_notify("READY=1")
@@ -68,12 +68,12 @@ def start_tunnel(config_folder_path: Path | None, region_id: str | None, backend
                 click.echo(f"Ports rebound: {parts}")
 
             def _stop(sig: signal.Signals) -> None:
-                nonlocal stopping
-                if stopping:
+                nonlocal destroying
+                if destroying is not None:
                     return
-                stopping = True
                 logger.warning("Received {}, stopping tunnel {}", sig.name, name)
-                asyncio.create_task(client.destroy_tunnel(name))
+                sd_notify("STOPPING=1")
+                destroying = asyncio.create_task(client.destroy_tunnel(name))
 
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.add_signal_handler(sig, _stop, sig)
@@ -97,5 +97,12 @@ def start_tunnel(config_folder_path: Path | None, region_id: str | None, backend
             finally:
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     loop.remove_signal_handler(sig)
+            # The daemon answers the start of the tunnel as soon as it is asked to destroy it, before tearing it down:
+            # exit only once it's torn down, so that systemd doesn't stop the daemon in the middle of it
+            if destroying is not None:
+                try:
+                    await destroying
+                except Exception as error:
+                    logger.warning("Tunnel {} may not have been torn down: {!r}", name, error)
 
     asyncio.run(_run())

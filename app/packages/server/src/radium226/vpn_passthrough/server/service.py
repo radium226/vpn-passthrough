@@ -131,7 +131,21 @@ class Service():
         default_backend_name: str | None = None,
         on_tunnels_changed: Callable[[list[TunnelInfo]], None] | None = None,
     ) -> AsyncIterator["Service"]:
-        yield Service(namespace_base_folder_path, backends=backends, default_backend_name=default_backend_name, on_tunnels_changed=on_tunnels_changed)
+        service = Service(namespace_base_folder_path, backends=backends, default_backend_name=default_backend_name, on_tunnels_changed=on_tunnels_changed)
+        try:
+            yield service
+        finally:
+            await service.destroy_all_tunnels()
+
+    async def destroy_all_tunnels(self) -> None:
+        """Tear down the tunnels still up, as the daemon stops: otherwise their network interfaces and nftables tables
+        outlive it, and a tunnel of the same name can't be set up again."""
+        for name in list(self.exit_stacks):
+            logger.info("Destroying tunnel {} as the daemon stops", name)
+            try:
+                await self._destroy_tunnel(name, wait=False)
+            except Exception:
+                logger.exception("Failed to destroy tunnel {} as the daemon stops", name)
 
     def _current_tunnels(self) -> list[TunnelInfo]:
         tunnels = []
@@ -616,12 +630,16 @@ class Service():
         fds: list[int],
         emit: Emit[Never],
     ) -> tuple[TunnelDestroyed, list[int]]:
-        self._shutting_down.add(request.name)
-        try:
-            active_procs = self._active_processes.pop(request.name, {})
-            self._tunnel_rebind_waiters.pop(request.name, None)
+        await self._destroy_tunnel(request.name, wait=request.wait)
+        return TunnelDestroyed(request_id=request.id, name=request.name), []
 
-            rebind_task = self._tunnel_rebind_tasks.pop(request.name, None)
+    async def _destroy_tunnel(self, name: TunnelName, *, wait: bool) -> None:
+        self._shutting_down.add(name)
+        try:
+            active_procs = self._active_processes.pop(name, {})
+            self._tunnel_rebind_waiters.pop(name, None)
+
+            rebind_task = self._tunnel_rebind_tasks.pop(name, None)
             if rebind_task is not None:
                 rebind_task.cancel()
                 try:
@@ -629,7 +647,7 @@ class Service():
                 except asyncio.CancelledError:
                     pass
 
-            if request.wait:
+            if wait:
                 procs = list(active_procs.values())
                 if procs:
                     await asyncio.gather(*[p.wait() for p in procs])
@@ -637,25 +655,24 @@ class Service():
             # Only remove the tunnel from bookkeeping (and thus from list-tunnels)
             # once we're actually done waiting — the namespace and its processes
             # are still alive up to this point.
-            self.namespaces.pop(request.name, None)
-            self.tunnel_contexts.pop(request.name, None)
-            self.processes.pop(request.name, None)
+            self.namespaces.pop(name, None)
+            self.tunnel_contexts.pop(name, None)
+            self.processes.pop(name, None)
 
             # Unblock handle_start_tunnel (and thus the client) before the slow
             # stack teardown so the client sees the stop immediately.
-            stop = self._tunnel_stop_signals.get(request.name)
+            stop = self._tunnel_stop_signals.get(name)
             if stop is not None and not stop.done():
                 stop.set_result(None)
 
-            stack = self.exit_stacks.pop(request.name, None)
+            stack = self.exit_stacks.pop(name, None)
             if stack is not None:
                 await stack.aclose()
-            logger.info("Tunnel {} destroyed", request.name)
+            logger.info("Tunnel {} destroyed", name)
             if self._on_tunnels_changed is not None:
                 self._on_tunnels_changed(self._current_tunnels())
-            return TunnelDestroyed(request_id=request.id, name=request.name), []
         finally:
-            self._shutting_down.discard(request.name)
+            self._shutting_down.discard(name)
 
 
 
