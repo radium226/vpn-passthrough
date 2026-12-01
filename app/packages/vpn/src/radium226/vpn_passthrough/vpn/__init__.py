@@ -19,8 +19,11 @@ class Region:
 type ForwardPort = Callable[[], AbstractAsyncContextManager[int]]
 
 
-@dataclass(frozen=True)
+@dataclass
 class Session:
+    """A connection to the VPN. The backend keeps gateway_ip, tun_ip and dns_servers current when the VPN connects
+    again on its own with other ones, as OpenVPN does."""
+
     gateway_ip: str
     tun_ip: str
     dns_servers: list[str]

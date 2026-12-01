@@ -28,7 +28,7 @@ __all__ = [
     "fetch_regions",
     "Region",
 ]
-from ._openvpn import OpenVPN
+from ._openvpn import ConnectionInfo, OpenVPN
 
 # The API of the gateway answers in a second: one which doesn't is a tunnel letting nothing through
 _CURL_TIMEOUT_SECONDS = 30
@@ -179,6 +179,14 @@ class PIABackend:
         server_ip, server_port = await self._fetch_server(region_id)
         logger.info("Connecting to PIA region {} via {}:{}", region_id, server_ip, server_port)
 
+        sessions: list[Session] = []
+
+        def _reconnected(connection_info: ConnectionInfo) -> None:
+            for session in sessions:
+                session.gateway_ip = connection_info.gateway_ip
+                session.tun_ip = connection_info.tun_ip
+                session.dns_servers = connection_info.dns_servers
+
         async with credentials_file(auth) as credentials_file_path:
             async with OpenVPN.connect(
                 netns_name,
@@ -187,6 +195,7 @@ class PIABackend:
                 credentials_file_path,
                 enter_namespace=enter_namespace,
                 ca_cert_path=_DEFAULT_CA_CERT_PATH,
+                on_reconnected=_reconnected,
             ) as connection_info:
                 @asynccontextmanager
                 async def _forward_port() -> AsyncIterator[int]:
@@ -198,13 +207,15 @@ class PIABackend:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
 
-                yield Session(
+                session = Session(
                     gateway_ip=connection_info.gateway_ip,
                     tun_ip=connection_info.tun_ip,
                     dns_servers=connection_info.dns_servers,
                     forward_port=_forward_port,
                     server_ip=server_ip,
                 )
+                sessions.append(session)
+                yield session
 
     async def list_regions(self) -> list[Region]:
         return await self._fetch_regions()

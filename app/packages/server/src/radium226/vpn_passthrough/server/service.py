@@ -46,7 +46,7 @@ from radium226.vpn_passthrough.messages import (
     TunnelStopped,
     TunnelsListed,
 )
-from radium226.vpn_passthrough.vpn import get_backend
+from radium226.vpn_passthrough.vpn import Session, get_backend
 from .dns import DNS
 from .kill_switch import KillSwitch
 from .internet import Internet
@@ -85,8 +85,6 @@ class BackendConfig:
 @dataclass
 class _TunnelContext:
     public_ip: str
-    gateway_ip: str
-    tun_ip: str
     forwarded_ports: dict[str, int]
     veth: str = ""
     veth_ip: str = ""
@@ -94,6 +92,16 @@ class _TunnelContext:
     vpeer_ip: str = ""
     region_id: str | None = None
     forward_port: Callable[[], AbstractAsyncContextManager[int]] | None = None
+    session: Session | None = None
+    """Of the VPN, which its backend keeps current when the VPN connects again with another address."""
+
+    @property
+    def gateway_ip(self) -> str:
+        return self.session.gateway_ip if self.session is not None else ""
+
+    @property
+    def tun_ip(self) -> str:
+        return self.session.tun_ip if self.session is not None else ""
 
 
 class Service():
@@ -246,8 +254,6 @@ class Service():
                 await emit(ConnectedToVPN(remote_ip=remote_ip, gateway_ip=session.gateway_ip, tun_ip=session.tun_ip, forwarded_ports=forwarded_ports), [])
                 self.tunnel_contexts[tunnel_name] = _TunnelContext(
                     public_ip=remote_ip,
-                    gateway_ip=session.gateway_ip,
-                    tun_ip=session.tun_ip,
                     forwarded_ports=forwarded_ports,
                     veth=network_interfaces.veth,
                     veth_ip=network_interfaces.veth_ip,
@@ -255,14 +261,13 @@ class Service():
                     vpeer_ip=network_interfaces.vpeer_ip,
                     region_id=region_id,
                     forward_port=session.forward_port,
+                    session=session,
                 )
             else:
                 await stack.enter_async_context(DNS.setup(namespace, nameservers=None, dns_overrides=dns_overrides))
                 await emit(DNSConfigured(nameservers=[]), [])
                 self.tunnel_contexts[tunnel_name] = _TunnelContext(
                     public_ip="",
-                    gateway_ip="",
-                    tun_ip="",
                     forwarded_ports={},
                     veth=network_interfaces.veth,
                     veth_ip=network_interfaces.veth_ip,
@@ -548,8 +553,6 @@ class Service():
                 new_ports[port_name] = new_port
             self.tunnel_contexts[tunnel_name] = _TunnelContext(
                 public_ip=ctx.public_ip,
-                gateway_ip=ctx.gateway_ip,
-                tun_ip=ctx.tun_ip,
                 forwarded_ports=new_ports,
                 veth=ctx.veth,
                 veth_ip=ctx.veth_ip,
@@ -557,6 +560,7 @@ class Service():
                 vpeer_ip=ctx.vpeer_ip,
                 region_id=ctx.region_id,
                 forward_port=ctx.forward_port,
+                session=ctx.session,
             )
             logger.info("Rebound ports for tunnel {} (new_ports={})", tunnel_name, new_ports)
             if emit is not None:

@@ -4,6 +4,7 @@ import stat
 import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -19,6 +20,40 @@ class ConnectionInfo:
     gateway_ip: str
     tun_ip: str
     dns_servers: list[str]
+
+
+type OnReconnected = Callable[[ConnectionInfo], None]
+
+
+async def _read_connection_info(reader: asyncio.StreamReader) -> ConnectionInfo | None:
+    """What the --up script reports, or None once OpenVPN closed the pipe. Without DNS pushed, the gateway resolves."""
+    data = await reader.readline()
+    if not data:
+        return None
+    gateway_ip = data.decode().strip()
+    tun_ip = (await reader.readline()).decode().strip()
+    dns_servers: list[str] = []
+    while True:
+        line = (await reader.readline()).decode().strip()
+        if not line:
+            break
+        dns_servers.append(line)
+    return ConnectionInfo(gateway_ip=gateway_ip, tun_ip=tun_ip, dns_servers=dns_servers or [gateway_ip])
+
+
+async def _follow_reconnections(
+    reader: asyncio.StreamReader, netns_name: str, on_reconnected: OnReconnected | None
+) -> None:
+    """OpenVPN connects again on its own (--resolv-retry, ping-restart), and runs the --up script again when the server
+    pushes other options, such as another address: the pipe stays open for these reports, which would otherwise fail
+    with a broken pipe and leave the address known of the tunnel stale."""
+    while (connection_info := await _read_connection_info(reader)) is not None:
+        logger.info(
+            "OpenVPN connected again in netns {} (gateway {}, tun_ip {}, dns {})",
+            netns_name, connection_info.gateway_ip, connection_info.tun_ip, connection_info.dns_servers,
+        )
+        if on_reconnected is not None:
+            on_reconnected(connection_info)
 
 
 async def _log_stream(stream: asyncio.StreamReader, label: str) -> None:
@@ -41,11 +76,14 @@ class OpenVPN:
         *,
         enter_namespace: EnterNamespace,
         ca_cert_path: Path,
+        on_reconnected: OnReconnected | None = None,
     ) -> AsyncIterator[ConnectionInfo]:
         """Start OpenVPN inside the namespace and yield a :class:`ConnectionInfo` once connected.
 
         The ``--up`` script pipes the gateway IP then the DNS IPs (one per line,
-        terminated by an empty line) so Python can write resolv.conf directly.
+        terminated by an empty line) so Python can write resolv.conf directly. It
+        runs again each time OpenVPN connects again with other options, which
+        ``on_reconnected`` is then told.
         """
         read_fd, write_fd = os.pipe()
 
@@ -116,6 +154,7 @@ class OpenVPN:
         os.close(write_fd)
 
         log_tasks: list[asyncio.Task[None]] = []
+        transport: asyncio.ReadTransport | None = None
         assert process.stdout is not None
         assert process.stderr is not None
         log_tasks.append(asyncio.create_task(_log_stream(process.stdout, "stdout")))
@@ -129,38 +168,17 @@ class OpenVPN:
                 os.fdopen(read_fd, "rb", closefd=False),
             )
 
-            async def _read_connection_info() -> ConnectionInfo:
-                data = await reader.readline()
-                if not data:
-                    raise RuntimeError("OpenVPN exited before connecting")
-                gateway_ip = data.decode().strip()
-                tun_ip = (await reader.readline()).decode().strip()
-                dns_servers: list[str] = []
-                while True:
-                    line = (await reader.readline()).decode().strip()
-                    if not line:
-                        break
-                    dns_servers.append(line)
-                return ConnectionInfo(gateway_ip=gateway_ip, tun_ip=tun_ip, dns_servers=dns_servers)
-
             try:
                 connection_info = await asyncio.wait_for(
-                    _read_connection_info(), timeout=_CONNECT_TIMEOUT
+                    _read_connection_info(reader), timeout=_CONNECT_TIMEOUT
                 )
             except TimeoutError:
                 raise TimeoutError(
                     f"OpenVPN did not connect within {_CONNECT_TIMEOUT}s"
                 )
-            finally:
-                transport.close()
-                os.close(read_fd)
-
-            if not connection_info.dns_servers:
-                connection_info = ConnectionInfo(
-                    gateway_ip=connection_info.gateway_ip,
-                    tun_ip=connection_info.tun_ip,
-                    dns_servers=[connection_info.gateway_ip],
-                )
+            if connection_info is None:
+                raise RuntimeError("OpenVPN exited before connecting")
+            log_tasks.append(asyncio.create_task(_follow_reconnections(reader, netns_name, on_reconnected)))
 
             logger.info(
                 "OpenVPN connected in netns {} (gateway {}, tun_ip {}, dns {})",
@@ -179,5 +197,8 @@ class OpenVPN:
             for task in log_tasks:
                 task.cancel()
             await asyncio.gather(*log_tasks, return_exceptions=True)
+            if transport is not None:
+                transport.close()
+            os.close(read_fd)
             os.unlink(up_script_path)
             logger.info("OpenVPN disconnected from netns {}", netns_name)

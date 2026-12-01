@@ -98,7 +98,7 @@ Three layers — **transport**, **protocol**, and **server/client**:
 
 ### VPN Package (app/packages/vpn)
 
-- `__init__.py` — Backend abstraction: `Backend` protocol with `connect()` context manager (yields `Session`) and `list_regions()`. `Session` dataclass with `gateway_ip`, `tun_ip`, `dns_servers`, `forward_port` (context manager returning port number). `Region` dataclass. `get_backend(name)` and `list_backends()` use `vpn_passthrough.vpn_backends` entry points for discovery.
+- `__init__.py` — Backend abstraction: `Backend` protocol with `connect()` context manager (yields `Session`) and `list_regions()`. `Session` dataclass with `gateway_ip`, `tun_ip`, `dns_servers`, `forward_port` (context manager returning port number); the backend keeps the first three current when the VPN connects again on its own, and the server's `_TunnelContext` reads them from the session rather than copying them. `Region` dataclass. `get_backend(name)` and `list_backends()` use `vpn_passthrough.vpn_backends` entry points for discovery.
 
 ### PIA Package (app/packages/pia)
 
@@ -108,7 +108,7 @@ Standalone utility for connecting a named netns to PIA VPN. All internal modules
 - `_run.py` — `async run(command, *, check, preexec_fn) -> (returncode, stdout_bytes)`: subprocess helper.
 - `_server_list.py` — `fetch_server(region_id)` and `fetch_regions()`.
 - `_credentials.py` — `credentials_file(auth)` async context manager for OpenVPN credentials.
-- `_openvpn.py` — `openvpn_connected()` async context manager: runs OpenVPN inside netns, yields `(gateway_ip, tun_ip, dns_servers)`.
+- `_openvpn.py` — `OpenVPN.connect()` async context manager: runs OpenVPN inside netns, yields a `ConnectionInfo` (`gateway_ip`, `tun_ip`, `dns_servers`); the `--up` pipe stays open, and each later report (OpenVPN reconnecting with another address) goes to `on_reconnected`.
 - `_gateway.py` — `allocate_forwarded_port()` and `rebind_loop()` for PIA port forwarding.
 - `ca.rsa.4096.crt` — PIA RSA 4096 CA certificate.
 - `__init__.py` — `PIA` frozen dataclass with `connect()` method, module-level `connect()` function, `PIASession` with `gateway_ip`, `tun_ip`, `dns_servers`, `forwarded_ports`.
