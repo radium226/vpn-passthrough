@@ -9,6 +9,15 @@ from loguru import logger
 
 _TUNNEL_NAME_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 
+# What the process of the namespace prints once unshare has made the namespaces, before it waits forever, and how long
+# it may take, on a machine where everything starts at once
+_READY_LINE = b"ready\n"
+_READY_TIMEOUT = 30.0
+
+
+class NamespaceNotReadyError(RuntimeError):
+    pass
+
 
 class Namespace:
     def __init__(self, name: str, base_folder_path: Path) -> None:
@@ -38,6 +47,16 @@ class Namespace:
             os.close(fd)
 
     @staticmethod
+    async def _wait_until_ready(proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=_READY_TIMEOUT)
+        except TimeoutError:
+            raise NamespaceNotReadyError(f"The namespace wasn't made within {_READY_TIMEOUT}s") from None
+        if line != _READY_LINE:
+            raise NamespaceNotReadyError(f"unshare failed to make the namespace (exit code {await proc.wait()})")
+
+    @staticmethod
     @asynccontextmanager
     async def create(name: str, *, base_folder_path: Path, client_pid: int | None = None) -> AsyncIterator["Namespace"]:
         if not _TUNNEL_NAME_RE.match(name):
@@ -55,19 +74,24 @@ class Namespace:
                 # Mounts of the host, made after the tunnel starts too, show up in the tunnel, while its own (its
                 # resolv.conf) stay inside
                 "--propagation", "slave",
-            "tail", "-f", "/dev/null",
+            # unshare makes the namespaces before it runs this, which says so, then waits forever as the same process
+            "sh", "-c", "echo ready && exec tail -f /dev/null",
         ]
 
         if client_pid is not None:
             cmd = ["nsenter", f"--mount=/proc/{client_pid}/ns/mnt", "--"] + cmd
 
-        proc = await asyncio.create_subprocess_exec(*cmd)
-        (ns_dir / "pid").write_text(str(proc.pid))
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE)
 
         try:
+            # Until the process says so, its namespaces are still those of the host, which a tunnel set up then would
+            # get its interfaces and default route put into
+            await Namespace._wait_until_ready(proc)
+            (ns_dir / "pid").write_text(str(proc.pid))
             yield Namespace(name, base_folder_path)
         finally:
-            proc.terminate()
+            if proc.returncode is None:
+                proc.terminate()
             await proc.wait()
             (ns_dir / "pid").unlink(missing_ok=True)
             try:
