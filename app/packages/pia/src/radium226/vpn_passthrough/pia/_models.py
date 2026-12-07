@@ -23,3 +23,5 @@ class PayloadAndSignature:
 class ForwardedPort:
     number: int
     payload_and_signature: PayloadAndSignature
+    # The token it was forwarded with, which no other port may use while it is
+    token: str

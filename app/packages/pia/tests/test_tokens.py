@@ -12,11 +12,21 @@ AUTH = models.Auth(user=models.User("p1234567"), password=models.Password("secre
 SIGNED = models.PayloadAndSignature(payload=models.Payload("eyJwb3J0IjogNTQzMjF9"), signature=models.Signature("s"))
 
 
-def test_a_token_kept_is_used_again_while_it_is_valid(tmp_path: Path) -> None:
-    TokenCache(tmp_path, now=1000.0).keep(AUTH, "token")
+def test_tokens_kept_are_used_again_while_they_are_valid(tmp_path: Path) -> None:
+    TokenCache(tmp_path, now=1000.0).keep(AUTH, "first")
+    TokenCache(tmp_path, now=2000.0).keep(AUTH, "second")
 
-    assert TokenCache(tmp_path, now=1000.0 + TOKEN_LIFETIME_SECONDS - 1).token(AUTH) == "token"
-    assert TokenCache(tmp_path, now=1000.0 + TOKEN_LIFETIME_SECONDS).token(AUTH) is None
+    assert TokenCache(tmp_path, now=1000.0 + TOKEN_LIFETIME_SECONDS - 1).tokens(AUTH) == ["first", "second"]
+    assert TokenCache(tmp_path, now=1000.0 + TOKEN_LIFETIME_SECONDS).tokens(AUTH) == ["second"]
+
+
+def test_a_token_kept_by_the_version_which_kept_one_is_used_again(tmp_path: Path) -> None:
+    tokens = TokenCache(tmp_path, now=1000.0)
+    tokens.keep(AUTH, "token")
+    (file_path,) = tmp_path.iterdir()
+    file_path.write_text('{"token": "old", "obtained_at": 1000.0}')
+
+    assert tokens.tokens(AUTH) == ["old"]
 
 
 def test_a_token_is_kept_readable_by_its_owner_only_and_without_the_account_in_its_name(tmp_path: Path) -> None:
@@ -30,11 +40,12 @@ def test_a_token_is_kept_readable_by_its_owner_only_and_without_the_account_in_i
 
 def test_a_token_forgotten_is_no_longer_used(tmp_path: Path) -> None:
     tokens = TokenCache(tmp_path)
-    tokens.keep(AUTH, "token")
+    tokens.keep(AUTH, "first")
+    tokens.keep(AUTH, "second")
 
-    tokens.forget(AUTH)
+    tokens.forget(AUTH, "first")
 
-    assert tokens.token(AUTH) is None
+    assert tokens.tokens(AUTH) == ["second"]
 
 
 def test_a_token_which_cannot_be_kept_fails_nothing(tmp_path: Path) -> None:
@@ -43,7 +54,7 @@ def test_a_token_which_cannot_be_kept_fails_nothing(tmp_path: Path) -> None:
 
     tokens.keep(AUTH, "token")
 
-    assert tokens.token(AUTH) is None
+    assert tokens.tokens(AUTH) == []
 
 
 class FakeBackend(PIABackend):
@@ -76,6 +87,7 @@ def token_folder_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     import radium226.vpn_passthrough.pia as pia
 
     monkeypatch.setattr(pia, "_TOKEN_CACHE_FOLDER_PATH", tmp_path)
+    monkeypatch.setattr(pia, "_TOKENS_IN_USE", set())
     return tmp_path
 
 
@@ -98,7 +110,7 @@ async def test_a_kept_token_which_the_gateway_refuses_is_replaced(token_folder_p
     await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
 
     assert backend.tokens_asked == 1
-    assert TokenCache(token_folder_path).token(AUTH) == "new"
+    assert TokenCache(token_folder_path).tokens(AUTH) == ["new"]
 
 
 @pytest.mark.asyncio
@@ -107,4 +119,33 @@ async def test_a_new_token_is_kept_for_the_next_start(token_folder_path: Path) -
 
     await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
 
-    assert TokenCache(token_folder_path).token(AUTH) == "new"
+    assert TokenCache(token_folder_path).tokens(AUTH) == ["new"]
+
+
+@pytest.mark.asyncio
+async def test_ports_forwarded_at_once_each_get_a_token_of_their_own(token_folder_path: Path) -> None:
+    TokenCache(token_folder_path).keep(AUTH, "kept")
+    backend = FakeBackend(valid_tokens={"kept", "new"}, new_tokens=["new"])
+
+    first = await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
+    second = await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
+
+    assert (first.token, second.token) == ("kept", "new")
+    assert TokenCache(token_folder_path).tokens(AUTH) == ["kept", "new"]
+
+
+@pytest.mark.asyncio
+async def test_the_tokens_kept_are_used_again_by_the_ports_of_the_next_start(token_folder_path: Path) -> None:
+    import radium226.vpn_passthrough.pia as pia
+
+    TokenCache(token_folder_path).keep(AUTH, "first")
+    TokenCache(token_folder_path).keep(AUTH, "second")
+    backend = FakeBackend(valid_tokens={"first", "second"}, new_tokens=[])
+
+    first = await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
+    second = await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
+    pia._TOKENS_IN_USE.discard(first.token)
+    third = await backend._allocate_forwarded_port("10.0.0.1", AUTH, lambda: None)
+
+    assert (first.token, second.token, third.token) == ("first", "second", "first")
+    assert backend.tokens_asked == 0

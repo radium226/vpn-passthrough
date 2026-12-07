@@ -40,6 +40,9 @@ _DEFAULT_CA_CERT_PATH = Path(__file__).parent / "ca.rsa.4096.crt"
 _SERVER_LIST_URL = "https://serverlist.piaservers.net/vpninfo/servers/v6"
 # Where the tokens of PIA are kept between the starts of the tunnels, and of the daemon, readable by root only
 _TOKEN_CACHE_FOLDER_PATH = Path("/var/lib/vpn-passthrough/pia")
+# The tokens of the ports the daemon forwards, by all its tunnels: as PIA keeps one port per token, a port forwarded
+# with the token of another would end that one
+_TOKENS_IN_USE: set[str] = set()
 
 
 class PortSignatureError(RuntimeError):
@@ -210,24 +213,37 @@ class PIABackend:
         gateway_ip: str, auth: Auth, enter_namespace: EnterNamespace
     ) -> ForwardedPort:
         tokens = TokenCache(_TOKEN_CACHE_FOLDER_PATH)
-        token = tokens.token(auth)
-        if token is None:
-            token = await self._get_auth_token(auth)
-            tokens.keep(auth, token)
-            pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
-        else:
+        # Taken at once, before anything is awaited, so that two ports forwarded together don't take the same
+        token = next((kept for kept in tokens.tokens(auth) if kept not in _TOKENS_IN_USE), None)
+        if token is not None:
+            _TOKENS_IN_USE.add(token)
             try:
                 pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
             except PortSignatureError as error:
-                logger.info("The token kept was refused ({}): getting a new one", error)
-                tokens.forget(auth)
-                token = await self._get_auth_token(auth)
-                tokens.keep(auth, token)
+                logger.info("A token kept was refused ({}): getting a new one", error)
+                _TOKENS_IN_USE.discard(token)
+                tokens.forget(auth, token)
+                token = None
+            except BaseException:
+                _TOKENS_IN_USE.discard(token)
+                raise
+        if token is None:
+            token = await self._get_auth_token(auth)
+            _TOKENS_IN_USE.add(token)
+            tokens.keep(auth, token)
+            try:
                 pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
+            except BaseException:
+                _TOKENS_IN_USE.discard(token)
+                raise
         port = self._decode_port(pas.payload)
-        await self._bind_port(gateway_ip, pas, enter_namespace)
+        try:
+            await self._bind_port(gateway_ip, pas, enter_namespace)
+        except BaseException:
+            _TOKENS_IN_USE.discard(token)
+            raise
         logger.info("Forwarded port {} allocated", port)
-        return ForwardedPort(number=port, payload_and_signature=pas)
+        return ForwardedPort(number=port, payload_and_signature=pas, token=token)
 
     async def _rebind_loop(
         self,
@@ -288,6 +304,7 @@ class PIABackend:
                     finally:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
+                        _TOKENS_IN_USE.discard(fp.token)
 
                 session = Session(
                     gateway_ip=connection_info.gateway_ip,
