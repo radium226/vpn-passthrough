@@ -82,6 +82,17 @@ class _SockFprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
 
+class SeccompProgram:
+    """A BPF program as prctl(PR_SET_SECCOMP) takes it, which keeps the memory its instructions lie in for as long as it
+    lives: sock_fprog only holds their address, which Python doesn't count as a reference."""
+
+    def __init__(self, program: bytes) -> None:
+        self._buffer = ctypes.create_string_buffer(program, len(program))
+        self.fprog = _SockFprog(
+            len=len(program) // SOCK_FILTER_SIZE, filter=ctypes.cast(self._buffer, ctypes.c_void_p).value
+        )
+
+
 class _CapData(ctypes.Structure):
     _fields_ = [
         ("effective", ctypes.c_uint32),
@@ -209,11 +220,7 @@ def make_preexec_fn(
     no_new_privs = client.no_new_privs or (bool(client.seccomp_filters) and CAP_SYS_ADMIN not in caps_to_use)
 
     # The BPF programs, made before the fork: the child only hands them to the kernel
-    filter_buffers = [ctypes.create_string_buffer(program, len(program)) for program in client.seccomp_filters]
-    filter_programs = [
-        _SockFprog(len=len(buffer) // SOCK_FILTER_SIZE, filter=ctypes.cast(buffer, ctypes.c_void_p).value)
-        for buffer in filter_buffers
-    ]
+    filter_programs = [SeccompProgram(program) for program in client.seccomp_filters]
 
     # Open namespace fds before the fork, as root, as the files of the tunnel, which the mount namespace of the client
     # may not show.
@@ -336,7 +343,10 @@ def make_preexec_fn(
         if no_new_privs:
             _check(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "prctl(PR_SET_NO_NEW_PRIVS)")
         for program in filter_programs:
-            _check(libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(program), 0, 0), "prctl(PR_SET_SECCOMP)")
+            _check(
+                libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(program.fprog), 0, 0),
+                "prctl(PR_SET_SECCOMP)",
+            )
 
 
     def _close_parent_fds() -> None:
