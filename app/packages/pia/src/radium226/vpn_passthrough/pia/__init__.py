@@ -3,7 +3,7 @@ import base64
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import httpx
 from loguru import logger
@@ -37,6 +37,41 @@ _DEFAULT_CA_CERT_PATH = Path(__file__).parent / "ca.rsa.4096.crt"
 _SERVER_LIST_URL = "https://serverlist.piaservers.net/vpninfo/servers/v6"
 
 
+# How long a request to PIA is tried again while it fails to connect or times out, as it may for a few seconds after the
+# network of the host starts again, and the longest it waits between two tries
+_REQUEST_RETRY_DURATION = 60.0
+_REQUEST_RETRY_MAX_DELAY = 10.0
+
+
+async def _requested(
+    method: str,
+    url: str,
+    *,
+    retry_duration: float = _REQUEST_RETRY_DURATION,
+    first_delay: float = 1.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    **arguments: Any,
+) -> httpx.Response:
+    """The answer of PIA to a request, tried again, waiting twice as long each time, while it fails to connect or
+    times out, until retry_duration has passed. An answer which is an error is raised at once."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + retry_duration
+    delay = first_delay
+    while True:
+        try:
+            async with httpx.AsyncClient(transport=transport) as http:
+                response = await http.request(method, url, timeout=10.0, **arguments)
+        except httpx.TransportError as error:
+            if loop.time() + delay > deadline:
+                raise
+            logger.warning("Request to {} failed ({!r}), trying again in {}s", url, error, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _REQUEST_RETRY_MAX_DELAY)
+            continue
+        response.raise_for_status()
+        return response
+
+
 def _auth_from_credentials(credentials: dict[str, str]) -> Auth:
     return Auth(user=User(credentials["username"]), password=Password(credentials["password"]))
 
@@ -47,9 +82,7 @@ class PIABackend:
 
     @staticmethod
     async def _fetch_regions() -> list[Region]:
-        async with httpx.AsyncClient() as http:
-            response = await http.get(_SERVER_LIST_URL, timeout=10.0)
-            response.raise_for_status()
+        response = await _requested("GET", _SERVER_LIST_URL)
         data = json.loads(response.text.split("\n", 1)[0])
         return [
             Region(
@@ -63,9 +96,7 @@ class PIABackend:
 
     @staticmethod
     async def _fetch_server(region_id: str) -> tuple[str, int]:
-        async with httpx.AsyncClient() as http:
-            response = await http.get(_SERVER_LIST_URL, timeout=10.0)
-            response.raise_for_status()
+        response = await _requested("GET", _SERVER_LIST_URL)
         data = json.loads(response.text.split("\n", 1)[0])
         ports: list[int] = data.get("groups", {}).get("ovpnudp", [{}])[0].get("ports", [1198])
         for region in data.get("regions", []):
@@ -80,13 +111,11 @@ class PIABackend:
         raise ValueError(f"Region {region_id!r} not found in PIA server list")
 
     async def _get_auth_token(self, auth: Auth) -> str:
-        async with httpx.AsyncClient() as http:
-            response = await http.post(
-                "https://privateinternetaccess.com/api/client/v2/token",
-                data={"username": auth.user, "password": auth.password},
-                timeout=10.0,
-            )
-            response.raise_for_status()
+        response = await _requested(
+            "POST",
+            "https://privateinternetaccess.com/api/client/v2/token",
+            data={"username": auth.user, "password": auth.password},
+        )
         return response.json()["token"]
 
     async def _get_port_signature(
