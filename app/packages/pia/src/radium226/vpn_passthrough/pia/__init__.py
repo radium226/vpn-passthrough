@@ -27,6 +27,7 @@ __all__ = [
     "Signature",
     "User",
     "connect",
+    "curl_query",
     "fetch_regions",
     "Region",
 ]
@@ -43,6 +44,26 @@ _TOKEN_CACHE_FOLDER_PATH = Path("/var/lib/vpn-passthrough/pia")
 
 class PortSignatureError(RuntimeError):
     pass
+
+
+def curl_query(values: dict[str, str]) -> bytes:
+    """A config of curl, read from its standard input by --config -, which adds the values to the query of its URL: the
+    token, or what binds a port, is so neither on its command line nor in the logs."""
+    lines = []
+    for name, value in values.items():
+        if any(character in value for character in '"\\\n\r'):
+            raise ValueError(f"The value of {name} can't be quoted in a config of curl")
+        lines.append(f'data-urlencode = "{name}={value}"\n')
+    return "".join(lines).encode()
+
+
+def _gateway_command(gateway_ip: str, endpoint: str) -> list[str]:
+    # The gateway is only reachable from inside the namespace and uses a self-signed certificate, so it is reached by
+    # curl run inside the namespace, which reads the query, secret, from its standard input
+    return [
+        "curl", "--silent", "--insecure", "--max-time", str(_CURL_TIMEOUT_SECONDS), "--config", "-", "-G",
+        f"https://{gateway_ip}:19999/{endpoint}",
+    ]
 
 
 # How long a request to PIA is tried again while it fails to connect, times out, or is answered that too many came, and
@@ -151,16 +172,11 @@ class PIABackend:
         str, 
         enter_namespace: EnterNamespace,
     ) -> PayloadAndSignature:
-        # The gateway is only reachable from inside the netns and uses a self-signed
-        # certificate, so we reach it via curl run inside the namespace.
         _, stdout = await run(
-            [
-                "curl", "--silent", "--insecure", "--max-time", str(_CURL_TIMEOUT_SECONDS), "-G",
-                "--data-urlencode", f"token={token}",
-                f"https://{gateway_ip}:19999/getSignature",
-            ],
+            _gateway_command(gateway_ip, "getSignature"),
             check=True,
             preexec_fn=enter_namespace,
+            input=curl_query({"token": token}),
         )
         data = json.loads(stdout)
         if data.get("status") != "OK":
@@ -180,14 +196,10 @@ class PIABackend:
         enter_namespace: EnterNamespace,
     ) -> None:
         _, stdout = await run(
-            [
-                "curl", "--silent", "--insecure", "--max-time", str(_CURL_TIMEOUT_SECONDS), "-G",
-                "--data-urlencode", f"payload={pas.payload}",
-                "--data-urlencode", f"signature={pas.signature}",
-                f"https://{gateway_ip}:19999/bindPort",
-            ],
+            _gateway_command(gateway_ip, "bindPort"),
             check=True,
             preexec_fn=enter_namespace,
+            input=curl_query({"payload": pas.payload, "signature": pas.signature}),
         )
         data = json.loads(stdout)
         if data.get("status") != "OK":
