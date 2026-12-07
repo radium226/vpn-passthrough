@@ -19,13 +19,13 @@ CLI (vpn-passthrough)
   └─► IPC Client ──[Unix socket]──► IPC Server
                                        └─► Service
                                              ├─ Network namespace (netns + veth)
-                                             ├─ DNS leak guard (nftables)
+                                             ├─ Kill switch (nftables)
                                              ├─ VPN connection (pluggable backend)
                                              └─ Process management (fd passing)
 ```
 
 1. The daemon (`start-server`) listens on a Unix socket and manages named tunnels.
-2. A tunnel is a Linux network namespace with a veth pair, a dedicated `resolv.conf`, and nftables rules that block DNS queries on the veth interface (preventing leaks to the host resolver).
+2. A tunnel is a Linux network namespace with a veth pair, a dedicated `resolv.conf`, and, once connected to a VPN, a kill switch: nftables rules on the host which drop everything leaving the veth but to the VPN server, so that nothing in the tunnel, DNS queries included, reaches the internet but through the VPN, even once it drops.
 3. When a VPN backend is configured, a VPN connection is launched inside the namespace; once connected, the daemon emits `ConnectedToVPN` with the assigned IPs and forwarded ports.
 4. Processes run inside tunnels via `SCM_RIGHTS` file descriptor passing so that the process inherits the client's stdin/stdout/stderr over the socket boundary.
 5. Command and argument templates support Jinja2 variables (`public_ip`, `gateway_ip`, `tun_ip`, `forwarded_ports`) resolved from the tunnel context at spawn time.
@@ -286,4 +286,4 @@ vpn-passthrough show-config --client-only
 
 - The daemon must run as root (network namespace and nftables manipulation require `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`).
 - The Unix socket is owned by the `vpn-passthrough` group (mode `0660`). Add trusted users to this group to grant access: they may run anything as anyone, root included. The processes of the tunnels don't keep this group.
-- DNS leak prevention is enforced via nftables rules inside each namespace that drop outgoing DNS traffic on the veth interface, ensuring all DNS queries route through the VPN tunnel.
+- Leaks are prevented by the kill switch: nftables rules on the host drop everything a tunnel connected to a VPN sends out of its veth but to the VPN server, DNS queries included, so that it only reaches the internet through the VPN, even once the VPN drops.
