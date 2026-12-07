@@ -11,6 +11,7 @@ from loguru import logger
 from radium226.vpn_passthrough.vpn import Region, Session, EnterNamespace
 
 from ._credentials import credentials_file
+from ._tokens import TokenCache
 from ._models import Auth, ForwardedPort, Password, Payload, PayloadAndSignature, Signature, User
 from ._run import run
 
@@ -22,6 +23,7 @@ __all__ = [
     "PayloadAndSignature",
     "PIABackend",
     "PIASession",
+    "PortSignatureError",
     "Signature",
     "User",
     "connect",
@@ -35,12 +37,29 @@ _CURL_TIMEOUT_SECONDS = 30
 
 _DEFAULT_CA_CERT_PATH = Path(__file__).parent / "ca.rsa.4096.crt"
 _SERVER_LIST_URL = "https://serverlist.piaservers.net/vpninfo/servers/v6"
+# Where the tokens of PIA are kept between the starts of the tunnels, and of the daemon, readable by root only
+_TOKEN_CACHE_FOLDER_PATH = Path("/var/lib/vpn-passthrough/pia")
 
 
-# How long a request to PIA is tried again while it fails to connect or times out, as it may for a few seconds after the
-# network of the host starts again, and the longest it waits between two tries
+class PortSignatureError(RuntimeError):
+    pass
+
+
+# How long a request to PIA is tried again while it fails to connect, times out, or is answered that too many came, and
+# the longest it waits between two tries but for what PIA asks
 _REQUEST_RETRY_DURATION = 60.0
 _REQUEST_RETRY_MAX_DELAY = 10.0
+_TOO_MANY_REQUESTS = 429
+
+_TOKEN_URL = "https://privateinternetaccess.com/api/client/v2/token"
+
+
+def _asked_delay(response: httpx.Response) -> float | None:
+    """The seconds PIA asks to wait before trying again, when it says so as a number."""
+    try:
+        return float(response.headers["Retry-After"])
+    except (KeyError, ValueError):
+        return None
 
 
 async def _requested(
@@ -52,8 +71,9 @@ async def _requested(
     transport: httpx.AsyncBaseTransport | None = None,
     **arguments: Any,
 ) -> httpx.Response:
-    """The answer of PIA to a request, tried again, waiting twice as long each time, while it fails to connect or
-    times out, until retry_duration has passed. An answer which is an error is raised at once."""
+    """The answer of PIA to a request, tried again, waiting twice as long each time, or as long as PIA asks, while it
+    fails to connect, times out, or is answered that too many came, until retry_duration has passed. An answer which
+    is another error is raised at once."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + retry_duration
     delay = first_delay
@@ -62,14 +82,22 @@ async def _requested(
             async with httpx.AsyncClient(transport=transport) as http:
                 response = await http.request(method, url, timeout=10.0, **arguments)
         except httpx.TransportError as error:
-            if loop.time() + delay > deadline:
-                raise
-            logger.warning("Request to {} failed ({!r}), trying again in {}s", url, error, delay)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, _REQUEST_RETRY_MAX_DELAY)
-            continue
-        response.raise_for_status()
-        return response
+            failure: Exception = error
+            wait = delay
+        else:
+            if response.status_code != _TOO_MANY_REQUESTS:
+                response.raise_for_status()
+                return response
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                failure = error
+            wait = _asked_delay(response) or delay
+        if loop.time() + wait > deadline:
+            raise failure
+        logger.warning("Request to {} failed ({!r}), trying again in {}s", url, failure, wait)
+        await asyncio.sleep(wait)
+        delay = min(delay * 2, _REQUEST_RETRY_MAX_DELAY)
 
 
 def _auth_from_credentials(credentials: dict[str, str]) -> Auth:
@@ -112,9 +140,7 @@ class PIABackend:
 
     async def _get_auth_token(self, auth: Auth) -> str:
         response = await _requested(
-            "POST",
-            "https://privateinternetaccess.com/api/client/v2/token",
-            data={"username": auth.user, "password": auth.password},
+            "POST", _TOKEN_URL, data={"username": auth.user, "password": auth.password}
         )
         return response.json()["token"]
 
@@ -137,6 +163,8 @@ class PIABackend:
             preexec_fn=enter_namespace,
         )
         data = json.loads(stdout)
+        if data.get("status") != "OK":
+            raise PortSignatureError(f"The gateway refused to sign a port: {data.get('message', data)}")
         return PayloadAndSignature(
             payload=Payload(data["payload"]),
             signature=Signature(data["signature"]),
@@ -169,8 +197,21 @@ class PIABackend:
         self,
         gateway_ip: str, auth: Auth, enter_namespace: EnterNamespace
     ) -> ForwardedPort:
-        token = await self._get_auth_token(auth)
-        pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
+        tokens = TokenCache(_TOKEN_CACHE_FOLDER_PATH)
+        token = tokens.token(auth)
+        if token is None:
+            token = await self._get_auth_token(auth)
+            tokens.keep(auth, token)
+            pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
+        else:
+            try:
+                pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
+            except PortSignatureError as error:
+                logger.info("The token kept was refused ({}): getting a new one", error)
+                tokens.forget(auth)
+                token = await self._get_auth_token(auth)
+                tokens.keep(auth, token)
+                pas = await self._get_port_signature(gateway_ip, token, enter_namespace)
         port = self._decode_port(pas.payload)
         await self._bind_port(gateway_ip, pas, enter_namespace)
         logger.info("Forwarded port {} allocated", port)

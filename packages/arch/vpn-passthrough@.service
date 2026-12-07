@@ -2,13 +2,19 @@
 Description=VPN Passthrough Tunnel %i
 After=vpn-passthrough.service
 Requires=vpn-passthrough.service
+# Never stop trying, as what fails, PIA or the network, comes back on its own: the services which the tunnel wants come
+# back with it. The services which need it may start it again sooner than RestartSec=, which a limit would count.
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/bin/vpn-passthrough --config /etc/vpn-passthrough start-tunnel %i
 Restart=on-failure
+# Waiting longer after each failure in a row, up to 5 minutes, lest PIA be asked again and again
 RestartSec=5
+RestartSteps=10
+RestartMaxDelaySec=5min
 Group=vpn-passthrough
 
 [Install]

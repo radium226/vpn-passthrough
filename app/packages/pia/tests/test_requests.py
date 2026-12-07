@@ -53,3 +53,25 @@ async def test_an_answer_which_is_an_error_is_not_tried_again() -> None:
         await _requested("POST", "https://pia.example/token", first_delay=0.01, transport=transport)
 
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_request_answered_that_too_many_came_is_tried_again_as_late_as_asked() -> None:
+    transport, requests = _transport(
+        httpx.Response(429, headers={"Retry-After": "0.02"}), httpx.Response(200, text="token")
+    )
+
+    response = await _requested("POST", "https://pia.example/token", first_delay=10.0, transport=transport)
+
+    assert response.text == "token"
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_request_asked_to_wait_past_the_time_left_fails_at_once() -> None:
+    transport, requests = _transport(httpx.Response(429, headers={"Retry-After": "3600"}), httpx.Response(200))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _requested("POST", "https://pia.example/token", retry_duration=1.0, transport=transport)
+
+    assert len(requests) == 1
